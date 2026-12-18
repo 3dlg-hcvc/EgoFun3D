@@ -12,12 +12,39 @@ import json
 import hydra
 from omegaconf import DictConfig, OmegaConf
 import time
-from dataset.dataset import Dataset, build_dataset
+from dataset.dataset import Dataset, build_dataset, temporary_video_from_frames
 from fusion.fusion import build_fusion_model, BaseFusion, FeatureMatchingFusion
 from fusion.reconstruction import build_reconstruction_model, BaseReconstruction, ViPEReconstruction
 from fusion.evaluate_reconstruction import save_mesh, save_reconstruction_metrics, evaluate_reconstruction, save_pcd, save_reconstruction_results_to_hdf5, load_reconstruction_results_from_hdf5
-from utils.reconstruction_utils import refine_point_mask, depth2xyz_world
+from utils.reconstruction_utils import refine_point_mask, depth2xyz_world, print_cuda_memory_usage, clear_unused_cuda_memory
 from segmentation.workflow import load_segmentation_masks_for_sample
+
+
+RECOMPUTED_SEGMENTATION_IOU_PATH = os.path.join(
+    "/3dlg-jupiter-project/FunGraph3D/self_capture_data/dataset/",
+    "sam3agent_gemini_recomputed_iou.json",
+)
+
+
+def load_recomputed_segmentation_ious():
+    with open(RECOMPUTED_SEGMENTATION_IOU_PATH, "r") as f:
+        iou_records = json.load(f)
+    if not isinstance(iou_records, list):
+        raise TypeError(
+            f"Expected a list in {RECOMPUTED_SEGMENTATION_IOU_PATH}"
+        )
+
+    iou_by_video = {}
+    for record in iou_records:
+        video_name = record.get("video_name")
+        if not isinstance(video_name, str):
+            raise ValueError(
+                f"IoU record has no string video_name: {record}"
+            )
+        if video_name in iou_by_video:
+            raise ValueError(f"Duplicate IoU record for video: {video_name}")
+        iou_by_video[video_name] = record
+    return iou_by_video
 
 
 def set_seed(seed: int):
@@ -40,6 +67,9 @@ def _get_mesh_save_path(save_dir: str, role: str, pred_mask: bool, mesh_format: 
 
 def evaluate(input_modality: str, eval_dataloader: DataLoader, fusion_model: BaseFusion, reconstruction_model: BaseReconstruction, config: DictConfig, save_dir: str):
     # Run segmentation
+    segmentation_iou_by_video = (
+        load_recomputed_segmentation_ious() if config.pred_mask else None
+    )
     if config.debug:
         print("Debug mode enabled: Limiting evaluation dataset to 1 sample.")
         max_dataset_size = 1
@@ -55,11 +85,13 @@ def evaluate(input_modality: str, eval_dataloader: DataLoader, fusion_model: Bas
         kptsB_origin_dict = {}
         video_frame_list = data["rgb_list"]
         save_pcd_dir = os.path.join(save_dir, data["video_name"], "reconstruction")
-        if os.path.exists(f"{save_pcd_dir}/reconstruction_results.h5") and not config.pred_mask:
+        if os.path.exists(f"{save_pcd_dir}/reconstruction_results.h5"):
             print("Reconstruction results already exist, skipping reconstruction and evaluation for this sample.")
+            clear_unused_cuda_memory()
             continue
         if config.pred_mask and os.path.exists(f"{save_pcd_dir}/reconstruction_metrics_receptor_pred_mask.json") and os.path.exists(f"{save_pcd_dir}/reconstruction_metrics_effector_pred_mask.json"):
             print("Pred mask reconstruction metrics already exist, skipping refinement and evaluation for this sample.")
+            clear_unused_cuda_memory()
             continue
         if not os.path.exists(save_pcd_dir):
             os.makedirs(save_pcd_dir)
@@ -79,10 +111,20 @@ def evaluate(input_modality: str, eval_dataloader: DataLoader, fusion_model: Bas
                     }
                     save_reconstruction_metrics(reconstruction_metrics, f"{save_pcd_dir}/reconstruction_metrics_{role}_pred_mask.json")
                     continue
-                segmentation_metric_path = f"{role_mask_dir}/segmentation_metrics.json"
-                with open(segmentation_metric_path, "r") as f:
-                    segmentation_metrics = json.load(f)
-                mean_iou = segmentation_metrics["mean_iou"]
+                segmentation_metrics = segmentation_iou_by_video.get(data["video_name"])
+                if segmentation_metrics is None:
+                    print(
+                        f"No recomputed IoU record for {data['video_name']}, "
+                        f"skipping reconstruction and evaluation for {role}."
+                    )
+                    reconstruction_metrics = {
+                        "chamfer_distance": 200,
+                        "rotation_error_radians": 0,
+                        "translation_error": 0
+                    }
+                    save_reconstruction_metrics(reconstruction_metrics, f"{save_pcd_dir}/reconstruction_metrics_{role}_pred_mask.json")
+                    continue
+                mean_iou = segmentation_metrics.get(f"{role}_mean_iou")
                 if mean_iou is None or mean_iou < config.pred_mask_iou_threshold:
                     print(f"Mean IoU for {role} is below threshold ({config.pred_mask_iou_threshold}), skipping reconstruction and evaluation for this role.")
                     reconstruction_metrics = {
@@ -113,8 +155,23 @@ def evaluate(input_modality: str, eval_dataloader: DataLoader, fusion_model: Bas
                 else:
                     init_extrinsics = data["camera_extrinsics"][0]
                     if isinstance(reconstruction_model, ViPEReconstruction):
-                        # video_dir = os.path.dirname(data["video_path"])
-                        reconstruction_results = reconstruction_model.reconstruct(data["video_path"], init_extrinsics, data["sample_indices"])
+                        if data.get("crop", False):
+                            with temporary_video_from_frames(
+                                video_frame_list,
+                                source_video_path=data["video_path"],
+                                sample_indices=data["sample_indices"],
+                            ) as temp_video_path:
+                                # The temporary video already contains only
+                                # sampled frames, so its indices are local.
+                                reconstruction_results = reconstruction_model.reconstruct(
+                                    temp_video_path,
+                                    init_extrinsics,
+                                    list(range(len(video_frame_list))),
+                                )
+                        else:
+                            reconstruction_results = reconstruction_model.reconstruct(
+                                data["video_path"], init_extrinsics, data["sample_indices"]
+                            )
                     else:
                         input_intrinsics = None
                         input_extrinsics = None
@@ -123,7 +180,9 @@ def evaluate(input_modality: str, eval_dataloader: DataLoader, fusion_model: Bas
                             input_intrinsics = data["camera_intrinsics"]
                         if input_modality.find("extrinsics") != -1:
                             input_extrinsics = data["camera_extrinsics"]
+                        # print_cuda_memory_usage(f"before reconstruct [{role}]")
                         reconstruction_results = reconstruction_model.reconstruct(video_frame_list, init_extrinsics, input_intrinsics, input_extrinsics, input_depth)
+                        # print_cuda_memory_usage(f"after reconstruct [{role}]")
             load_results_end = time.time()
             print(f"Initial reconstruction time: {load_results_end - load_results_start:.2f} seconds")
             if reconstruction_results is None:
@@ -161,7 +220,17 @@ def evaluate(input_modality: str, eval_dataloader: DataLoader, fusion_model: Bas
             
             fuse_start = time.time()
             if isinstance(fusion_model, FeatureMatchingFusion):
-                fused_part_pcd, transformation_list, kptsA_origin_dict, kptsB_origin_dict = fusion_model.fuse_part_pcds(valid_video_frame_list, valid_mask_list, valid_points_map_list, kptsA_origin_dict, kptsB_origin_dict)
+                # print_cuda_memory_usage(f"before fuse_part_pcds [{role}]")
+                fused_part_pcd, transformation_list, kptsA_origin_dict, kptsB_origin_dict = fusion_model.fuse_part_pcds(
+                    valid_video_frame_list,
+                    valid_mask_list,
+                    valid_points_map_list,
+                    kptsA_origin_dict,
+                    kptsB_origin_dict,
+                    initial_state=data.get("initial_state", "close"),
+                    no_fuse=config.no_fuse
+                )
+                # print_cuda_memory_usage(f"after fuse_part_pcds [{role}]")
                 # print("kpts len:", len(kptsA_origin_dict), len(kptsB_origin_dict))
             # elif isinstance(fusion_model, TrackingFusion):
             #     if tracks3d is None:
@@ -171,12 +240,14 @@ def evaluate(input_modality: str, eval_dataloader: DataLoader, fusion_model: Bas
             fuse_end = time.time()
             print(f"Fusion time: {fuse_end - fuse_start:.2f} seconds")
             # Evaluate reconstruction
+            # print_cuda_memory_usage(f"before evaluate_reconstruction [{role}]")
             chamfer_dist, rot_error, trans_error = evaluate_reconstruction(
                 pred_pcd=fused_part_pcd,
                 pred_extrinsics=reconstruction_results["extrinsics"],
                 gt_pcd=data["geometry_data"][role]["part_pcd"],
                 gt_extrinsics=data["camera_extrinsics"],
             )
+            # print_cuda_memory_usage(f"after evaluate_reconstruction [{role}]")
             if not config.pred_mask:
                 save_pcd(fused_part_pcd, f"{save_pcd_dir}/{role}_fused.ply")
             else:
@@ -202,7 +273,7 @@ def evaluate(input_modality: str, eval_dataloader: DataLoader, fusion_model: Bas
                 )
             role_end = time.time()
             print(f"Total time for {role} (including fusion and evaluation): {role_end - role_start:.2f} seconds")
-        if config.save_mesh:
+        if config.save_mesh and reconstruction_results is not None:
             base_mask_list = np.logical_and(
                 data["object_mask_list"],
                 np.logical_not(np.logical_or(data["receptor_mask_list"], data["effector_mask_list"]))
@@ -224,6 +295,7 @@ def evaluate(input_modality: str, eval_dataloader: DataLoader, fusion_model: Bas
                     base_valid_points_map_list,
                     kptsA_origin_dict,
                     kptsB_origin_dict,
+                    initial_state=data.get("initial_state", "close"),
                 )
                 save_mesh(
                     reconstruction_results=reconstruction_results,
@@ -234,11 +306,14 @@ def evaluate(input_modality: str, eval_dataloader: DataLoader, fusion_model: Bas
                     observation_indices=np.asarray(base_valid_frame_ids, dtype=int),
                     num_observations=3
                 )
-        if reconstruction_results is not None and not config.pred_mask:
+        if reconstruction_results is not None and config.save_reconstruction_results:
             save_reconstruction_results_to_hdf5(reconstruction_results, f"{save_pcd_dir}/reconstruction_results.h5")
         data_count += 1
         end_time = time.time()
         print(f"Total evaluation time for this sample: {end_time - start_time:.2f} seconds")
+        # print_cuda_memory_usage("after evaluation")
+        clear_unused_cuda_memory()
+        # print_cuda_memory_usage("after clearing unused memory")
 
 
 @hydra.main(version_base="1.3", config_path="config", config_name="default")
