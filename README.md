@@ -17,7 +17,7 @@
 Simon Fraser University
 </strong>
 
-<h2>3DV 2027</h3>
+<h2>3DV 2027</h2>
 
 </div>
 
